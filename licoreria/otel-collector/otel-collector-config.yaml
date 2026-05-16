@@ -1,0 +1,109 @@
+# otel-collector-config.yaml
+# OpenTelemetry Collector: recibe de los microservicios y exporta a New Relic
+
+receivers:
+  # Recibe trazas, métricas y logs via OTLP/HTTP (puerto 4318) y OTLP/gRPC (puerto 4317)
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+        cors:
+          allowed_origins:
+            - "*"
+
+processors:
+  # Agrupa datos en batches para envío eficiente (asíncrono)
+  batch:
+    send_batch_size: 1000
+    timeout: 10s
+    send_batch_max_size: 1500
+
+  # Agrega atributos de recursos comunes a todos los datos
+  resource:
+    attributes:
+      - key: "platform"
+        value: "licoreria"
+        action: upsert
+      - key: "cloud.region"
+        value: "us-central1"
+        action: upsert
+
+  # Filtra datos de salud (reduce ruido en New Relic)
+  filter/health:
+    traces:
+      span:
+        - 'attributes["http.target"] == "/health"'
+
+  # Limita uso de memoria del collector
+  memory_limiter:
+    limit_mib: 256
+    spike_limit_mib: 64
+    check_interval: 5s
+
+exporters:
+  # Exporta a New Relic via OTLP (recomendado por New Relic)
+  otlp/newrelic:
+    endpoint: otlp.nr-data.net:4317
+    headers:
+      api-key: ${NEW_RELIC_LICENSE_KEY}
+    compression: gzip
+    timeout: 30s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true        # Cola asíncrona (requerimiento del ejercicio)
+      num_consumers: 10
+      queue_size: 1000
+
+  # También exporta a Jaeger para debug local
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+  # Logging local para debug
+  debug:
+    verbosity: detailed
+    sampling_initial: 5
+    sampling_thereafter: 200
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+  zpages:
+    endpoint: 0.0.0.0:55679
+
+service:
+  extensions: [health_check, pprof, zpages]
+  pipelines:
+    # Pipeline de trazas: recibe → filtra health → agrega recursos → batch → exporta
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/health, resource, batch]
+      exporters: [otlp/newrelic, otlp/jaeger, debug]
+
+    # Pipeline de métricas
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp/newrelic, debug]
+
+    # Pipeline de logs
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp/newrelic, debug]
+
+  telemetry:
+    logs:
+      level: warn    # Logs del propio collector
+    metrics:
+      level: detailed
+      address: 0.0.0.0:8888

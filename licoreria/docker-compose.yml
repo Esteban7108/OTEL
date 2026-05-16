@@ -1,0 +1,128 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Licorería - Arquitectura completa con OpenTelemetry → New Relic
+#
+# Servicios:
+#   postgres        → Base de datos
+#   otel-collector  → Recibe telemetría y exporta a New Relic + Jaeger
+#   jaeger          → Visualización local de trazas
+#   auth-service    → API 1: Validación de edad
+#   inventory-service → API 2: CRUD inventario
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: licoreria-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: licoreria
+      POSTGRES_USER: licoreria_user
+      POSTGRES_PASSWORD: licoreria_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U licoreria_user -d licoreria"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - licoreria-net
+
+  # ── OpenTelemetry Collector ──────────────────────────────────────────────────
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.111.0
+    container_name: licoreria-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otel/config.yaml"]
+    environment:
+      # ⚠️ REEMPLAZA con tu License Key de New Relic (ingest key)
+      NEW_RELIC_LICENSE_KEY: ${NEW_RELIC_LICENSE_KEY:-TU_NEW_RELIC_LICENSE_KEY_AQUI}
+    volumes:
+      - ./otel-collector/otel-collector-config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+      - "8888:8888"   # Métricas del propio collector
+      - "13133:13133" # Health check
+      - "55679:55679" # zPages (debug UI)
+    depends_on:
+      - jaeger
+    networks:
+      - licoreria-net
+
+  # ── Jaeger (visualización local de trazas) ────────────────────────────────
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    container_name: licoreria-jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"  # UI de Jaeger → http://localhost:16686
+      - "4317"         # Solo interno (el collector le habla directamente)
+    networks:
+      - licoreria-net
+
+  # ── Auth Service ─────────────────────────────────────────────────────────────
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    container_name: licoreria-auth-service
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      PORT: 3001
+      INVENTORY_SERVICE_URL: http://inventory-service:3002
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: auth-service
+      LOG_LEVEL: info
+    ports:
+      - "3001:3001"
+    depends_on:
+      otel-collector:
+        condition: service_started
+    networks:
+      - licoreria-net
+
+  # ── Inventory Service ─────────────────────────────────────────────────────
+  inventory-service:
+    build:
+      context: ./inventory-service
+      dockerfile: Dockerfile
+    container_name: licoreria-inventory-service
+    restart: unless-stopped
+    environment:
+      NODE_ENV: development
+      PORT: 3002
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: licoreria
+      DB_USER: licoreria_user
+      DB_PASSWORD: licoreria_pass
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: inventory-service
+      LOG_LEVEL: info
+    ports:
+      - "3002:3002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    networks:
+      - licoreria-net
+
+volumes:
+  postgres_data:
+
+networks:
+  licoreria-net:
+    driver: bridge
